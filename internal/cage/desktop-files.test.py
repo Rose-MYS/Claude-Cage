@@ -156,6 +156,61 @@ class FileBrokerTests(unittest.TestCase):
         self.assertIsNone(self.delivered[-1][1])
 
 
+class NotificationStoreAndFocusTests(unittest.TestCase):
+    def test_store_records_replaces_bounds_and_writes_atomically(self):
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / 'notifications.json'
+            store = files.NotificationStore(path)
+
+            # Empty summary and body assigns an ID without writing noise.
+            empty_id = store.record('Claude', 0, '   ', '\x00\n')
+            self.assertEqual(empty_id, 1)
+            self.assertFalse(path.exists())
+
+            nid1 = store.record('Claude', 0, '  Task\nfinished  ', 'Done\twith\x07details', urgency='critical', silent=True)
+            self.assertEqual(nid1, 2)
+            data = json.loads(path.read_text(encoding='utf-8'))
+            self.assertEqual(data['seq'], 1)
+            self.assertEqual(len(data['items']), 1)
+            self.assertEqual(data['items'][0]['nid'], 2)
+            self.assertEqual(data['items'][0]['summary'], 'Task finished')
+            self.assertEqual(data['items'][0]['body'], 'Done with details')
+            self.assertEqual(data['items'][0]['urgency'], 'critical')
+            self.assertTrue(data['items'][0]['silent'])
+
+            # Replaces-id updates existing item while advancing sequence number.
+            nid_replaced = store.record('Claude', nid1, 'Updated', 'Body 2', urgency='invalid')
+            self.assertEqual(nid_replaced, nid1)
+            data = json.loads(path.read_text(encoding='utf-8'))
+            self.assertEqual(data['seq'], 2)
+            self.assertEqual(len(data['items']), 1)
+            self.assertEqual(data['items'][0]['summary'], 'Updated')
+            self.assertEqual(data['items'][0]['urgency'], 'normal')
+
+            # Ring buffer bounds stored items.
+            for index in range(files.NOTIFICATIONS_LIMIT + 10):
+                store.record('Claude', 0, f'Title {index}', f'Body {index}')
+            data = json.loads(path.read_text(encoding='utf-8'))
+            self.assertEqual(len(data['items']), files.NOTIFICATIONS_LIMIT)
+            self.assertEqual(data['items'][-1]['summary'], f'Title {files.NOTIFICATIONS_LIMIT + 9}')
+
+            # Remove drops item and persists updated snapshot.
+            last_nid = data['items'][-1]['nid']
+            self.assertTrue(store.remove(last_nid))
+            self.assertFalse(store.remove(last_nid))
+            data_after = json.loads(path.read_text(encoding='utf-8'))
+            self.assertEqual(len(data_after['items']), files.NOTIFICATIONS_LIMIT - 1)
+
+    def test_focus_controller_validation_without_display(self):
+        old_display = os.environ.pop('DISPLAY', None)
+        self.addCleanup(lambda: os.environ.__setitem__('DISPLAY', old_display) if old_display is not None else None)
+        ctrl = files.FocusController()
+        self.assertEqual(ctrl.set_focused(False), {'ok': True, 'focused': False})
+        self.assertEqual(ctrl.set_focused(True), {'ok': True, 'focused': True})
+        with self.assertRaises(ValueError):
+            ctrl.set_focused('yes')
+
+
 @unittest.skipUnless(sys.platform == 'linux' and os.environ.get('DBUS_SESSION_BUS_ADDRESS'),
                      'requires an isolated Linux D-Bus session')
 class DesktopFileDBusTests(unittest.TestCase):
@@ -173,11 +228,52 @@ class DesktopFileDBusTests(unittest.TestCase):
             os.environ['THEME_VARIANT_FILE'] = str(theme_file)
             self.addCleanup(lambda: os.environ.__setitem__('THEME_VARIANT_FILE', old_theme_env) if old_theme_env is not None else os.environ.pop('THEME_VARIANT_FILE', None))
             broker = files.Broker(root / 'uploads')
-            portal = files.Portal(broker)
+            notifications = files.NotificationStore(root / 'notifications.json')
+            portal = files.Portal(broker, notifications=notifications)
             broker.deliver = portal.deliver
             threading.Thread(target=portal.run, daemon=True).start()
             client = Gio.DBusConnection.new_for_address_sync(os.environ['DBUS_SESSION_BUS_ADDRESS'],
                 Gio.DBusConnectionFlags.AUTHENTICATION_CLIENT | Gio.DBusConnectionFlags.MESSAGE_BUS_CONNECTION, None, None)
+
+            caps = client.call_sync('org.freedesktop.Notifications', files.NOTIFICATIONS_PATH,
+                'org.freedesktop.Notifications', 'GetCapabilities', None,
+                GLib.VariantType.new('(as)'), Gio.DBusCallFlags.NONE, 5000, None)
+            self.assertEqual(caps.unpack(), (['body'],))
+
+            info = client.call_sync('org.freedesktop.Notifications', files.NOTIFICATIONS_PATH,
+                'org.freedesktop.Notifications', 'GetServerInformation', None,
+                GLib.VariantType.new('(ssss)'), Gio.DBusCallFlags.NONE, 5000, None)
+            self.assertEqual(info.unpack(), ('notification-daemon', 'freedesktop.org', '1.0', '1.2'))
+
+            closed_signals, closed_event = [], threading.Event()
+            def on_closed(_conn, _sender, _path, _iface, _signal, params):
+                closed_signals.append(params.unpack())
+                closed_event.set()
+            client.signal_subscribe(None, 'org.freedesktop.Notifications', 'NotificationClosed', None, None,
+                                    Gio.DBusSignalFlags.NONE, on_closed)
+
+            nid_variant = client.call_sync('org.freedesktop.Notifications', files.NOTIFICATIONS_PATH,
+                'org.freedesktop.Notifications', 'Notify',
+                GLib.Variant('(susssasa{sv}i)', (
+                    'Claude', 0, '', 'Claude 完成任务', '代码检查已结束', [],
+                    {'urgency': GLib.Variant('y', 2), 'suppress-sound': GLib.Variant('b', True)}, -1,
+                )),
+                GLib.VariantType.new('(u)'), Gio.DBusCallFlags.NONE, 5000, None)
+            nid = nid_variant.unpack()[0]
+            self.assertGreater(nid, 0)
+            saved_notif = json.loads((root / 'notifications.json').read_text(encoding='utf-8'))
+            self.assertEqual(saved_notif['seq'], 1)
+            self.assertEqual(saved_notif['items'][0]['nid'], nid)
+            self.assertEqual(saved_notif['items'][0]['summary'], 'Claude 完成任务')
+            self.assertEqual(saved_notif['items'][0]['body'], '代码检查已结束')
+            self.assertEqual(saved_notif['items'][0]['urgency'], 'critical')
+            self.assertTrue(saved_notif['items'][0]['silent'])
+
+            client.call_sync('org.freedesktop.Notifications', files.NOTIFICATIONS_PATH,
+                'org.freedesktop.Notifications', 'CloseNotification',
+                GLib.Variant('(u)', (nid,)), None, Gio.DBusCallFlags.NONE, 5000, None)
+            self.assertTrue(closed_event.wait(5))
+            self.assertEqual(closed_signals[-1], (nid, 3))
 
             version = client.call_sync('org.freedesktop.portal.Desktop', files.ROOT,
                 'org.freedesktop.DBus.Properties', 'Get', GLib.Variant('(ss)', ('org.freedesktop.portal.Settings', 'version')),

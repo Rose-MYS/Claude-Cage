@@ -40,7 +40,7 @@ internal sealed class MainWindow : Form
     private string smokePhase = "starting";
     private readonly CancellationTokenSource lifetime = new();
     private readonly Dictionary<string, (string[] Paths, DateTime Expires)> fileSelections = new();
-    private (string TerminalID, string ConnectionID)? pendingNotification;
+    private (string TerminalID, string DesktopID, string ConnectionID)? pendingNotification;
     // The tray balloon reports clicks without saying which balloon was clicked.
     // Once two targets are outstanding, a click only brings Cage forward.
     private bool pendingNotificationAmbiguous;
@@ -101,8 +101,8 @@ internal sealed class MainWindow : Form
             var ambiguous = pendingNotificationAmbiguous;
             pendingNotification = null;
             pendingNotificationAmbiguous = false;
-            if (!ambiguous && target != null && target.Value.TerminalID.Length > 0)
-                Script("window.dispatchEvent(new CustomEvent('cage-notification-click',{detail:" + JsonSerializer.Serialize(new { terminal_id = target.Value.TerminalID, connection_id = target.Value.ConnectionID }) + "}));");
+            if (!ambiguous && target != null && (target.Value.TerminalID.Length > 0 || target.Value.DesktopID.Length > 0))
+                Script("window.dispatchEvent(new CustomEvent('cage-notification-click',{detail:" + JsonSerializer.Serialize(new { terminal_id = target.Value.TerminalID, desktop_id = target.Value.DesktopID, connection_id = target.Value.ConnectionID }) + "}));");
         };
         updater = new AppUpdater(PublishUpdate, () => { allowQuit = true; Close(); }, () => _ = Bootstrap(), report: message => _ = Backend.Report(message));
         Shown += async (_, _) => {
@@ -811,15 +811,18 @@ internal sealed class MainWindow : Form
                     var notifTitle = request.Text("title");
                     var notifBody = request.Text("body");
                     var terminalID = request.Text("terminal_id");
+                    var desktopID = request.Text("desktop_id");
                     var connectionID = request.Text("connection_id");
                     if (notifTitle.Length is 0 or > 200) throw new InvalidDataException("通知标题无效");
                     if (notifBody.Length > 500) throw new InvalidDataException("通知内容过长");
                     if (terminalID.Length > 0 && !System.Text.RegularExpressions.Regex.IsMatch(terminalID, "^[a-f0-9]{16}$"))
                         throw new InvalidDataException("通知目标终端无效");
+                    if (desktopID.Length > 0 && desktopID != "default" && !System.Text.RegularExpressions.Regex.IsMatch(desktopID, "^[a-f0-9]{24}$"))
+                        throw new InvalidDataException("通知目标桌面无效");
                     if (connectionID.Length > 128) throw new InvalidDataException("通知连接标识无效");
-                    if (pendingNotification != null && pendingNotification.Value != (terminalID, connectionID))
+                    if (pendingNotification != null && pendingNotification.Value != (terminalID, desktopID, connectionID))
                         pendingNotificationAmbiguous = true;
-                    pendingNotification = (terminalID, connectionID);
+                    pendingNotification = (terminalID, desktopID, connectionID);
                     tray.ShowBalloonTip(5000, notifTitle, notifBody.Length > 0 ? notifBody : notifTitle, ToolTipIcon.None);
                     result = new { delivered = true, permission = "authorized" };
                     break;

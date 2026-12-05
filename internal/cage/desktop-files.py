@@ -27,6 +27,13 @@ ROOT = '/org/freedesktop/portal/desktop'
 SETTINGS_PORTAL = 'org.freedesktop.portal.Settings'
 APPEARANCE_NS = 'org.freedesktop.appearance'
 COLOR_SCHEMES = {'': 0, 'dark': 1, 'light': 2}
+NOTIFICATIONS_BUS = 'org.freedesktop.Notifications'
+NOTIFICATIONS_PATH = '/org/freedesktop/Notifications'
+NOTIFICATIONS_LIMIT = 32
+NOTIFICATIONS_TITLE_LIMIT = 200
+NOTIFICATIONS_BODY_LIMIT = 500
+NOTIFICATIONS_APP_LIMIT = 100
+URGENCY_NAMES = {0: 'low', 1: 'normal', 2: 'critical'}
 
 
 def initial_color_scheme():
@@ -305,6 +312,8 @@ class Handler(BaseHTTPRequestHandler):
                     result = broker.start(value.get('kind', 'paste'))
                 elif route.path == '/appearance' and getattr(self.server, 'portal', None):
                     result = self.server.portal.set_appearance(value.get('variant', ''))
+                elif route.path == '/focus' and getattr(self.server, 'focus', None):
+                    result = self.server.focus.set_focused(value.get('focused'))
                 elif route.path == '/finish':
                     result = broker.finish(value.get('id', ''))
                 elif route.path == '/finish-image':
@@ -353,6 +362,169 @@ def bind(lib, name, result, *args):
     return function
 
 
+def _clean_text(value, limit):
+    if not isinstance(value, str):
+        return ''
+    text = re.sub(r'[\x00-\x08\x0b-\x1f\x7f]+', ' ', value)
+    text = re.sub(r'[ \t\r\n]+', ' ', text).strip()
+    if len(text) > limit:
+        return text[:limit]
+    return text
+
+
+class NotificationStore:
+    """Bounded ephemeral record of freedesktop notifications for one desktop session."""
+
+    def __init__(self, path=None):
+        self.path = Path(path) if path else None
+        self.lock = threading.Lock()
+        self.seq = 0
+        self.next_nid = 0
+        self.items = []
+
+    def _write_locked(self, now):
+        if self.path is None:
+            return
+        payload = {
+            'updated_at': now,
+            'seq': self.seq,
+            'items': list(self.items),
+        }
+        tmp = self.path.with_name(f'.{self.path.name}.tmp.{os.getpid()}.{threading.get_ident()}')
+        data = json.dumps(payload, ensure_ascii=False, separators=(',', ':')).encode('utf-8')
+        fd = os.open(str(tmp), os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+        try:
+            os.write(fd, data)
+        finally:
+            os.close(fd)
+        os.replace(tmp, self.path)
+
+    def record(self, app_name, replaces_id, summary, body, urgency='normal', silent=False):
+        clean_app = _clean_text(app_name, NOTIFICATIONS_APP_LIMIT)
+        clean_summary = _clean_text(summary, NOTIFICATIONS_TITLE_LIMIT)
+        clean_body = _clean_text(body, NOTIFICATIONS_BODY_LIMIT)
+        if urgency not in ('low', 'normal', 'critical'):
+            urgency = 'normal'
+        now = time.time()
+        with self.lock:
+            if isinstance(replaces_id, int) and 0 < replaces_id <= 0x7fffffff:
+                nid = replaces_id
+                if nid > self.next_nid:
+                    self.next_nid = nid
+            else:
+                self.next_nid = (self.next_nid % 0x7fffffff) + 1
+                nid = self.next_nid
+            if not clean_summary and not clean_body:
+                return nid
+            self.seq += 1
+            entry = {
+                'seq': self.seq,
+                'nid': nid,
+                'app_name': clean_app,
+                'summary': clean_summary,
+                'body': clean_body,
+                'urgency': urgency,
+                'silent': bool(silent),
+                'created_at': now,
+            }
+            self.items = [item for item in self.items if item.get('nid') != nid]
+            self.items.append(entry)
+            if len(self.items) > NOTIFICATIONS_LIMIT:
+                self.items = self.items[-NOTIFICATIONS_LIMIT:]
+            self._write_locked(now)
+            return nid
+
+    def remove(self, nid):
+        with self.lock:
+            before = len(self.items)
+            self.items = [item for item in self.items if item.get('nid') != nid]
+            if len(self.items) != before:
+                self._write_locked(time.time())
+                return True
+            return False
+
+
+class FocusController:
+    """Sync host Desktop focus state into Openbox via an off-screen InputOnly holder."""
+
+    def __init__(self, display_factory=None):
+        self._display_factory = display_factory
+        self._lock = threading.Lock()
+        self._display = None
+        self._holder = None
+        self._last_client = None
+        self._focused = True
+
+    def _connect(self):
+        if self._display is not None:
+            return self._display
+        if self._display_factory is not None:
+            self._display = self._display_factory()
+        else:
+            from Xlib import display as xdisplay
+            self._display = xdisplay.Display()
+        return self._display
+
+    def _reset(self):
+        self._holder = None
+        if self._display is not None:
+            try:
+                self._display.close()
+            except Exception:
+                pass
+            self._display = None
+
+    def set_focused(self, focused):
+        if not isinstance(focused, bool):
+            raise ValueError('聚焦状态无效')
+        with self._lock:
+            if not os.environ.get('DISPLAY') and self._display_factory is None:
+                self._focused = focused
+                return {'ok': True, 'focused': focused}
+            try:
+                self._apply_locked(focused)
+                self._focused = focused
+                return {'ok': True, 'focused': focused}
+            except Exception:
+                self._reset()
+                raise
+
+    def _apply_locked(self, focused):
+        from Xlib import X, protocol
+        d = self._connect()
+        root = d.screen().root
+        net_active = d.intern_atom('_NET_ACTIVE_WINDOW')
+        net_clients = d.intern_atom('_NET_CLIENT_LIST')
+        if not focused:
+            active = root.get_full_property(net_active, X.AnyPropertyType)
+            if active and active.value and active.value[0]:
+                self._last_client = int(active.value[0])
+            if self._holder is None:
+                self._holder = root.create_window(-10, -10, 1, 1, 0, 0, X.InputOnly, X.CopyFromParent, override_redirect=True)
+                self._holder.map()
+            d.set_input_focus(self._holder, X.RevertToNone, X.CurrentTime)
+            d.sync()
+            return
+        if self._holder is not None:
+            try:
+                self._holder.destroy()
+            finally:
+                self._holder = None
+        clients_prop = root.get_full_property(net_clients, X.AnyPropertyType)
+        client_ids = [int(wid) for wid in (clients_prop.value if clients_prop and clients_prop.value else []) if wid]
+        target = None
+        if self._last_client in client_ids:
+            target = self._last_client
+        elif client_ids:
+            target = client_ids[-1]
+        if target:
+            win = d.create_resource_object('window', target)
+            ev = protocol.event.ClientMessage(window=win, client_type=net_active, data=(32, [1, X.CurrentTime, 0, 0, 0]))
+            root.send_event(ev, event_mask=X.SubstructureRedirectMask | X.SubstructureNotifyMask)
+            d.set_input_focus(win, X.RevertToParent, X.CurrentTime)
+        d.sync()
+
+
 class Portal:
     """GIO is already required by the desktop; no Python D-Bus package needed."""
     XML = '''<node><interface name="org.freedesktop.portal.FileChooser">
@@ -376,10 +548,25 @@ class Portal:
       <signal name="SettingChanged"><arg type="s"/><arg type="s"/><arg type="v"/></signal>
       </interface><interface name="org.freedesktop.portal.Request">
       <method name="Close"/><signal name="Response"><arg type="u"/><arg type="a{sv}"/></signal>
+      </interface><interface name="org.freedesktop.Notifications">
+      <method name="GetCapabilities"><arg type="as" direction="out"/></method>
+      <method name="Notify">
+        <arg type="s" direction="in"/><arg type="u" direction="in"/><arg type="s" direction="in"/>
+        <arg type="s" direction="in"/><arg type="s" direction="in"/><arg type="as" direction="in"/>
+        <arg type="a{sv}" direction="in"/><arg type="i" direction="in"/><arg type="u" direction="out"/>
+      </method>
+      <method name="CloseNotification"><arg type="u" direction="in"/></method>
+      <method name="GetServerInformation">
+        <arg type="s" direction="out"/><arg type="s" direction="out"/>
+        <arg type="s" direction="out"/><arg type="s" direction="out"/>
+      </method>
+      <signal name="NotificationClosed"><arg type="u"/><arg type="u"/></signal>
+      <signal name="ActionInvoked"><arg type="u"/><arg type="s"/></signal>
       </interface></node>'''
 
-    def __init__(self, broker):
+    def __init__(self, broker, notifications=None):
         self.broker, self.objects = broker, {}
+        self.notifications = notifications if notifications is not None else NotificationStore()
         self.color_scheme = initial_color_scheme()
         self.glib = C.CDLL(find_library('glib-2.0') or 'libglib-2.0.so.0')
         self.gio = C.CDLL(find_library('gio-2.0') or 'libgio-2.0.so.0')
@@ -391,6 +578,8 @@ class Portal:
         self.n_children = bind(self.glib, 'g_variant_n_children', C.c_size_t, p)
         self.string = bind(self.glib, 'g_variant_get_string', s, p, p)
         self.boolean = bind(self.glib, 'g_variant_get_boolean', C.c_int, p)
+        self.uint32 = bind(self.glib, 'g_variant_get_uint32', u, p)
+        self.byte = bind(self.glib, 'g_variant_get_byte', C.c_ubyte, p)
         self.lookup = bind(self.glib, 'g_variant_lookup_value', p, p, s, p)
         self.unref = bind(self.glib, 'g_variant_unref', None, p)
         self.new_string = bind(self.glib, 'g_variant_new_string', p, s)
@@ -452,6 +641,16 @@ class Portal:
                                        ('/org/freedesktop/FileManager1', 'org.freedesktop.FileManager1')):
             if not self.register(self.connection, object_path.encode(), self.interface(self.node, interface.encode()), C.byref(self.vtable), None, None, None):
                 raise RuntimeError('本机文件打开接口无法注册')
+        notif_reply = call(self.connection, b'org.freedesktop.DBus', b'/org/freedesktop/DBus', b'org.freedesktop.DBus',
+                           b'RequestName', self.tuple(self.new_string(NOTIFICATIONS_BUS.encode()), self.new_uint(4)),
+                           None, 0, 5000, None, None)
+        if notif_reply:
+            code = self.child(notif_reply, 0)
+            notif_code = self.uint32(code)
+            self.unref(code)
+            self.unref(notif_reply)
+            if notif_code == 1:
+                self.register(self.connection, NOTIFICATIONS_PATH.encode(), self.interface(self.node, NOTIFICATIONS_BUS.encode()), C.byref(self.vtable), None, None, None)
         self.loop = bind(self.glib, 'g_main_loop_new', p, p, C.c_int)(None, False)
 
     def tuple(self, *values):
@@ -488,6 +687,60 @@ class Portal:
 
     def method(self, _connection, sender, path, interface, method, parameters, invocation, _data):
         try:
+            if interface == NOTIFICATIONS_BUS.encode():
+                if method == b'GetCapabilities':
+                    caps = self.array('s', [self.new_string(b'body')])
+                    self.reply(invocation, self.tuple(caps))
+                    return
+                if method == b'GetServerInformation':
+                    self.reply(invocation, self.tuple(
+                        self.new_string(b'notification-daemon'),
+                        self.new_string(b'freedesktop.org'),
+                        self.new_string(b'1.0'),
+                        self.new_string(b'1.2'),
+                    ))
+                    return
+                if method == b'CloseNotification':
+                    nid_val = self.child(parameters, 0)
+                    try:
+                        nid = int(self.uint32(nid_val))
+                    finally:
+                        self.unref(nid_val)
+                    self.notifications.remove(nid)
+                    self.emit(self.connection, None, NOTIFICATIONS_PATH.encode(), NOTIFICATIONS_BUS.encode(),
+                              b'NotificationClosed', self.tuple(self.new_uint(nid), self.new_uint(3)), None)
+                    self.reply(invocation, self.tuple())
+                    return
+                if method == b'Notify':
+                    app_val = self.child(parameters, 0)
+                    replaces_val = self.child(parameters, 1)
+                    summary_val = self.child(parameters, 3)
+                    body_val = self.child(parameters, 4)
+                    hints_val = self.child(parameters, 6)
+                    try:
+                        app_name = self.string(app_val, None).decode('utf-8', 'replace')
+                        replaces_id = int(self.uint32(replaces_val))
+                        summary = self.string(summary_val, None).decode('utf-8', 'replace')
+                        body = self.string(body_val, None).decode('utf-8', 'replace')
+                        silent = self.option(hints_val, 'suppress-sound', False)
+                        urgency = 'normal'
+                        urg_val = self.lookup(hints_val, b'urgency', b'y')
+                        if urg_val:
+                            try:
+                                urgency = URGENCY_NAMES.get(int(self.byte(urg_val)), 'normal')
+                            finally:
+                                self.unref(urg_val)
+                    finally:
+                        self.unref(app_val)
+                        self.unref(replaces_val)
+                        self.unref(summary_val)
+                        self.unref(body_val)
+                        self.unref(hints_val)
+                    nid = self.notifications.record(app_name, replaces_id, summary, body, urgency=urgency, silent=silent)
+                    self.reply(invocation, self.tuple(self.new_uint(nid)))
+                    return
+                self.error(invocation, b'org.freedesktop.DBus.Error.UnknownMethod', b'Unknown method')
+                return
             if interface == SETTINGS_PORTAL.encode():
                 if method in (b'Read', b'ReadOne'):
                     ns_val, key_val = self.child(parameters, 0), self.child(parameters, 1)
@@ -768,7 +1021,8 @@ def main():
     from importlib.machinery import SourceFileLoader
     downloads = SourceFileLoader('cage_desktop_downloads', '/usr/local/lib/desktop-downloads.py').load_module()
     broker = Broker(directory, downloads=downloads.create_downloads(runtime))
-    portal = Portal(broker)
+    notifications = NotificationStore(runtime / 'notifications.json')
+    portal = Portal(broker, notifications=notifications)
     broker.deliver = portal.deliver
     socket = runtime / 'files.sock'
     socket.unlink(missing_ok=True)
@@ -776,6 +1030,7 @@ def main():
     os.chmod(socket, 0o600)
     server.broker = broker
     server.portal = portal
+    server.focus = FocusController()
     threading.Thread(target=server.serve_forever, daemon=True).start()
     portal.run()
 

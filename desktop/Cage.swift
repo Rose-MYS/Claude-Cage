@@ -936,6 +936,10 @@ final class CageApp: NSObject, NSApplicationDelegate, NSWindowDelegate, WKNaviga
         if !terminalID.isEmpty && terminalID.range(of: "^[a-f0-9]{16}$", options: .regularExpression) == nil {
             reply(nil, "通知目标终端无效"); return
         }
+        let desktopID = body["desktop_id"] as? String ?? ""
+        if !desktopID.isEmpty && desktopID != "default" && desktopID.range(of: "^[a-f0-9]{24}$", options: .regularExpression) == nil {
+            reply(nil, "通知目标桌面无效"); return
+        }
         let connectionID = body["connection_id"] as? String ?? ""
         guard connectionID.count <= 128 else { reply(nil, "通知连接标识无效"); return }
         let playSound = (body["sound"] as? Bool) ?? true
@@ -948,7 +952,7 @@ final class CageApp: NSObject, NSApplicationDelegate, NSWindowDelegate, WKNaviga
             content.title = title
             content.body = message
             content.sound = playSound ? .default : nil
-            content.userInfo = ["terminal_id": terminalID, "connection_id": connectionID]
+            content.userInfo = ["terminal_id": terminalID, "desktop_id": desktopID, "connection_id": connectionID]
             let request = UNNotificationRequest(identifier: identifier, content: content, trigger: nil)
             center.add(request) { error in
                 DispatchQueue.main.async {
@@ -975,6 +979,7 @@ final class CageApp: NSObject, NSApplicationDelegate, NSWindowDelegate, WKNaviga
     func userNotificationCenter(_ center: UNUserNotificationCenter, didReceive response: UNNotificationResponse, withCompletionHandler completionHandler: @escaping () -> Void) {
         let info = response.notification.request.content.userInfo
         let terminalID = info["terminal_id"] as? String ?? ""
+        let desktopID = info["desktop_id"] as? String ?? ""
         let connectionID = info["connection_id"] as? String ?? ""
         DispatchQueue.main.async {
             if self.window != nil {
@@ -984,8 +989,8 @@ final class CageApp: NSObject, NSApplicationDelegate, NSWindowDelegate, WKNaviga
             NSApp.activate(ignoringOtherApps: true)
             self.publishWindowVisibility()
             self.publishWindowFocus(true)
-            if !terminalID.isEmpty,
-               let data = try? JSONSerialization.data(withJSONObject: ["terminal_id": terminalID, "connection_id": connectionID]),
+            if (!terminalID.isEmpty || !desktopID.isEmpty),
+               let data = try? JSONSerialization.data(withJSONObject: ["terminal_id": terminalID, "desktop_id": desktopID, "connection_id": connectionID]),
                let json = String(data: data, encoding: .utf8) {
                 self.webView?.evaluateJavaScript("window.dispatchEvent(new CustomEvent('cage-notification-click',{detail:\(json)}));", completionHandler: nil)
             }

@@ -20,6 +20,9 @@ import (
 //go:embed cli_events_watch.py
 var cliEventsWatchHelper string
 
+//go:embed desktop_events_watch.py
+var desktopEventsWatchHelper string
+
 // The watcher reads the same guest state directory as cli_channel.py. Reuse
 // that file's ROOT definition instead of keeping a second copy of the path.
 var cliEventsWatchSource = sync.OnceValue(func() string {
@@ -40,6 +43,7 @@ const notificationPreferenceFile = "notifications.json"
 type NotificationPreferences struct {
 	TurnCompletion string `json:"turn_completion"`
 	Approval       string `json:"approval"`
+	Desktop        string `json:"desktop"`
 	Sound          bool   `json:"sound"`
 }
 
@@ -50,6 +54,7 @@ func defaultNotificationPreferences() NotificationPreferences {
 	return NotificationPreferences{
 		TurnCompletion: "off",
 		Approval:       "off",
+		Desktop:        "off",
 		Sound:          true,
 	}
 }
@@ -73,6 +78,9 @@ func loadNotificationPreferences(profile string) NotificationPreferences {
 	if !validNotificationMode(pref.Approval) {
 		pref.Approval = "off"
 	}
+	if !validNotificationMode(pref.Desktop) {
+		pref.Desktop = "off"
+	}
 	return pref
 }
 
@@ -91,7 +99,7 @@ func (s *Server) notificationPreferences(w http.ResponseWriter, r *http.Request)
 		if !readJSON(w, r, &pref, 2048) {
 			return
 		}
-		if !validNotificationMode(pref.TurnCompletion) || !validNotificationMode(pref.Approval) {
+		if !validNotificationMode(pref.TurnCompletion) || !validNotificationMode(pref.Approval) || !validNotificationMode(pref.Desktop) {
 			http.Error(w, "请选择有效的通知方式。", http.StatusBadRequest)
 			return
 		}
@@ -108,11 +116,17 @@ func (s *Server) notificationPreferences(w http.ResponseWriter, r *http.Request)
 type notificationEvent struct {
 	ID            string `json:"id"`
 	Kind          string `json:"kind"`
-	TerminalID    string `json:"terminal_id"`
-	TabID         string `json:"tab_id"`
+	TerminalID    string `json:"terminal_id,omitempty"`
+	TabID         string `json:"tab_id,omitempty"`
 	CLISessionID  string `json:"cli_session_id,omitempty"`
 	TerminalTitle string `json:"terminal_title,omitempty"`
 	WorkspaceName string `json:"workspace_name,omitempty"`
+	DesktopID     string `json:"desktop_id,omitempty"`
+	DesktopLabel  string `json:"desktop_label,omitempty"`
+	Title         string `json:"title,omitempty"`
+	Body          string `json:"body,omitempty"`
+	Urgency       string `json:"urgency,omitempty"`
+	Silent        bool   `json:"silent,omitempty"`
 }
 
 type guestChannelEvent struct {
@@ -123,13 +137,26 @@ type guestChannelEvent struct {
 	Seq        int    `json:"seq"`
 }
 
+type guestDesktopNotificationEvent struct {
+	ID        string `json:"id"`
+	Event     string `json:"event"`
+	DesktopID string `json:"desktop_id"`
+	Seq       int    `json:"seq"`
+	AppName   string `json:"app_name"`
+	Title     string `json:"title"`
+	Body      string `json:"body"`
+	Urgency   string `json:"urgency"`
+	Silent    bool   `json:"silent"`
+}
+
 type notificationHub struct {
-	mu          sync.Mutex
-	subscribers map[chan notificationEvent]struct{}
-	seen        map[string]struct{}
-	seenOrder   []string
-	wakeCh      chan struct{}
-	watchCancel context.CancelFunc
+	mu                 sync.Mutex
+	subscribers        map[chan notificationEvent]struct{}
+	seen               map[string]struct{}
+	seenOrder          []string
+	wakeCh             chan struct{}
+	watchCancel        context.CancelFunc
+	desktopWatchCancel context.CancelFunc
 }
 
 func (h *notificationHub) wake() {
@@ -160,13 +187,24 @@ func (h *notificationHub) setWatchCancel(cancel context.CancelFunc) {
 	h.mu.Unlock()
 }
 
+func (h *notificationHub) setDesktopWatchCancel(cancel context.CancelFunc) {
+	h.mu.Lock()
+	h.desktopWatchCancel = cancel
+	h.mu.Unlock()
+}
+
 func (h *notificationHub) stopWatcher() {
 	h.mu.Lock()
 	cancel := h.watchCancel
 	h.watchCancel = nil
+	desktopCancel := h.desktopWatchCancel
+	h.desktopWatchCancel = nil
 	h.mu.Unlock()
 	if cancel != nil {
 		cancel()
+	}
+	if desktopCancel != nil {
+		desktopCancel()
 	}
 }
 
@@ -189,7 +227,7 @@ func (h *notificationHub) subscribe() (<-chan notificationEvent, func()) {
 }
 
 func (h *notificationHub) publish(ev notificationEvent) bool {
-	if ev.ID == "" || ev.Kind == "" || ev.TerminalID == "" {
+	if ev.ID == "" || ev.Kind == "" || (ev.TerminalID == "" && ev.DesktopID == "") {
 		return false
 	}
 	h.mu.Lock()
@@ -252,6 +290,63 @@ func (s *Server) dispatchGuestNotification(raw guestChannelEvent) bool {
 		CLISessionID:  sharedID,
 		TerminalTitle: title,
 		WorkspaceName: workspaceName,
+	})
+}
+
+func truncateRunes(s string, max int) string {
+	s = strings.TrimSpace(s)
+	if max <= 0 || len(s) <= max {
+		return s
+	}
+	runes := []rune(s)
+	if len(runes) <= max {
+		return s
+	}
+	return string(runes[:max])
+}
+
+func (s *Server) desktopNotificationLabel(desktopID string) string {
+	if desktopID == "" {
+		return ""
+	}
+	s.claudeAccounts.mu.Lock()
+	list, err := s.loadClaudeAccounts()
+	s.claudeAccounts.mu.Unlock()
+	if err != nil {
+		return ""
+	}
+	entry := list.desktopEntry(desktopID)
+	if desktopID == "default" && list.DesktopLabels["default"] == "" && list.desktopOwner("default") == nil {
+		return ""
+	}
+	return truncateRunes(entry.Label, 100)
+}
+
+func (s *Server) dispatchDesktopNotification(raw guestDesktopNotificationEvent) bool {
+	if raw.Event != "desktop_notification" || raw.ID == "" {
+		return false
+	}
+	if raw.DesktopID != "default" && !validClaudeID(raw.DesktopID) {
+		return false
+	}
+	title := truncateRunes(raw.Title, 200)
+	body := truncateRunes(raw.Body, 500)
+	if title == "" && body == "" {
+		return false
+	}
+	urgency := raw.Urgency
+	if urgency != "low" && urgency != "normal" && urgency != "critical" {
+		urgency = "normal"
+	}
+	return s.notifications.publish(notificationEvent{
+		ID:           raw.ID,
+		Kind:         "desktop_notification",
+		DesktopID:    raw.DesktopID,
+		DesktopLabel: s.desktopNotificationLabel(raw.DesktopID),
+		Title:        title,
+		Body:         body,
+		Urgency:      urgency,
+		Silent:       raw.Silent,
 	})
 }
 
@@ -428,4 +523,151 @@ func (s *Server) streamGuestNotifications(ctx context.Context, connections []str
 		return scanErr
 	}
 	return waitErr
+}
+
+func (s *Server) monitorDesktopNotifications(ctx context.Context) {
+	ticker := time.NewTicker(2 * time.Second)
+	defer ticker.Stop()
+	for ctx.Err() == nil {
+		s.mu.Lock()
+		ready := s.ready && !s.closing
+		s.mu.Unlock()
+		epoch, unlocked := s.account.access()
+		if !ready || !unlocked {
+			select {
+			case <-ctx.Done():
+				return
+			case <-ticker.C:
+			}
+			continue
+		}
+		watchCtx, cancel := context.WithCancel(ctx)
+		s.notifications.setDesktopWatchCancel(cancel)
+		stopEpoch := context.AfterFunc(epoch, cancel)
+		err := s.streamDesktopNotifications(watchCtx)
+		stopEpoch()
+		cancel()
+		s.notifications.setDesktopWatchCancel(nil)
+		if err != nil && ctx.Err() == nil && watchCtx.Err() == nil {
+			_ = diagnostics.New(s.profile).Record("warn", "desktop-notifications", "guest desktop notification stream disconnected: "+err.Error())
+		}
+		select {
+		case <-ctx.Done():
+			return
+		case <-time.After(time.Second):
+		}
+	}
+}
+
+func (s *Server) streamDesktopNotifications(ctx context.Context) error {
+	payload, err := json.Marshal(map[string]any{
+		"max_age": notificationMaxAge.Seconds(),
+	})
+	if err != nil {
+		return err
+	}
+	command := "exec /bin/bash -c " + shellescape.Quote("exec 3>&1 1>&2; exec /bin/bash -lc "+shellescape.Quote("exec 1>&3 3>&-; exec "+shellescape.QuoteCommand([]string{"python3", "-I", "-", string(payload)})))
+	cmd := s.sshCommand(ctx, "-T", s.sshTarget(), "--", command)
+	cmd.Stdin = strings.NewReader(desktopEventsWatchHelper)
+	cmd.WaitDelay = 2 * time.Second
+	stdout, err := cmd.StdoutPipe()
+	if err != nil {
+		return err
+	}
+	if err := cmd.Start(); err != nil {
+		return err
+	}
+	scanner := bufio.NewScanner(stdout)
+	scanner.Buffer(make([]byte, 4096), 64<<10)
+	for scanner.Scan() {
+		var raw guestDesktopNotificationEvent
+		if json.Unmarshal(scanner.Bytes(), &raw) != nil {
+			continue
+		}
+		if raw.Event == "ping" {
+			continue
+		}
+		s.dispatchDesktopNotification(raw)
+	}
+	scanErr := scanner.Err()
+	waitErr := cmd.Wait()
+	if scanErr != nil {
+		return scanErr
+	}
+	return waitErr
+}
+
+func (s *Server) claudeDesktopFocus(w http.ResponseWriter, r *http.Request) {
+	s.handleDesktopFocus(w, r, "default")
+}
+
+func (s *Server) handleDesktopFocus(w http.ResponseWriter, r *http.Request, desktopID string) {
+	if !s.hasTrustedView(r) {
+		http.Error(w, "焦点同步仅限本机 Cage 窗口", http.StatusForbidden)
+		return
+	}
+	var input struct {
+		Focused *bool `json:"focused"`
+	}
+	if !readJSON(w, r, &input, 256) {
+		return
+	}
+	if input.Focused == nil {
+		http.Error(w, "缺少聚焦状态", http.StatusBadRequest)
+		return
+	}
+	if !s.vmRunning() {
+		jsonReply(w, map[string]any{"ok": false})
+		return
+	}
+	ctx, cancel := context.WithTimeout(r.Context(), 3*time.Second)
+	defer cancel()
+	ok, err := s.setDesktopFocus(ctx, desktopID, *input.Focused)
+	if err != nil {
+		jsonReply(w, map[string]any{"ok": false})
+		return
+	}
+	jsonReply(w, map[string]any{"ok": ok, "focused": *input.Focused})
+}
+
+func (s *Server) setDesktopFocus(ctx context.Context, desktopID string, focused bool) (bool, error) {
+	sock, err := desktopFileSocket(desktopID)
+	if err != nil {
+		return false, err
+	}
+	asWorkUser, err := s.linuxTemplate("sudo -H -u cage ")
+	if err != nil {
+		return false, err
+	}
+	body := `{"focused":false}`
+	if focused {
+		body = `{"focused":true}`
+	}
+	script := "if [ -S " + shellescape.Quote(sock) + " ]; then " + asWorkUser +
+		"curl --silent --max-time 2 --unix-socket " + shellescape.Quote(sock) +
+		" -X POST -H 'Content-Type: application/json' -d " + shellescape.Quote(body) +
+		" http://localhost/focus; else printf '{\"ok\":false}'; fi"
+	if reply, shared, err := s.guestShared(ctx, script); shared {
+		if err != nil || reply.code != 0 {
+			return false, err
+		}
+		var out struct {
+			OK bool `json:"ok"`
+		}
+		if json.Unmarshal(reply.stdout, &out) != nil {
+			return false, nil
+		}
+		return out.OK, nil
+	}
+	raw, err := s.guestQuick(ctx, script)
+	if err != nil {
+		return false, err
+	}
+	var out struct {
+		OK bool `json:"ok"`
+	}
+	if json.Unmarshal(raw, &out) != nil {
+		return false, nil
+	}
+	return out.OK, nil
 }

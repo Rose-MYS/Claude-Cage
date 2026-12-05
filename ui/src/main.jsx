@@ -90,7 +90,7 @@ import { networkState, isGuestLocalURL } from "./safety-state.mjs";
 import { needsProxySetup } from "./onboarding-state.mjs";
 import { NetworkLatency } from "./network-latency";
 import { NetworkSpeed } from "./network-speed";
-import { isWindowFocused, useWindowVisibility } from "./window-visibility";
+import { isWindowFocused, useWindowFocus, useWindowVisibility } from "./window-visibility";
 import {
   createNotificationDeduplicator,
   defaultNotificationPreferences,
@@ -163,6 +163,7 @@ function App() {
   const appUpdates = useAppUpdates();
   const [recoveringEditor, setRecoveringEditor] = useState(false);
   const windowVisible = useWindowVisibility();
+  const windowFocused = useWindowFocus();
   const windowVisibleRef = useRef(windowVisible);
   windowVisibleRef.current = windowVisible;
   const [serverStatus, setStatus] = useState(null),
@@ -1315,9 +1316,31 @@ function App() {
     };
     const onClicked = (event) => {
       const detail = event.detail || {};
-      if (!detail.terminal_id) return;
       if (detail.connection_id && detail.connection_id !== getClientContext().connection_id) return;
       const state = notificationViewRef.current;
+      if (detail.desktop_id) {
+        setSettingsOpen(false);
+        setSafetyOpen(false);
+        setManagementPage("");
+        setHome(false);
+        if (detail.desktop_id === "default") {
+          state.accountDesktops.clear();
+          setDesktopOpen(true);
+          return;
+        }
+        void (async () => {
+          const catalog = state.accountDesktops?.catalog || await state.accountDesktops?.refresh?.(true);
+          const entries = catalog?.instances ?? catalog?.accounts ?? [];
+          const target = entries.find((item) => item.id === detail.desktop_id);
+          if (target) {
+            void state.accountDesktops.act(target, "start");
+          } else {
+            setDesktopOpen(true);
+          }
+        })();
+        return;
+      }
+      if (!detail.terminal_id) return;
       const tabId = "terminal:" + detail.terminal_id;
       if (!state.tabs.some((item) => item.id === tabId)) return;
       state.accountDesktops.clear();
@@ -1350,21 +1373,29 @@ function App() {
         return;
       }
       const state = notificationViewRef.current;
-      const overlayOpen = Boolean(
+      const desktopOverlayOpen = Boolean(
         state.settingsOpen ||
         state.managementPage ||
-        state.desktopOpen ||
-        state.viewingAccountDesktop ||
         state.showHome ||
         state.safetyOpen ||
         state.dialog,
       );
+      const overlayOpen = Boolean(
+        desktopOverlayOpen ||
+        state.desktopOpen ||
+        state.viewingAccountDesktop,
+      );
       const viewingTerminal = !overlayOpen && Boolean(
         detail.tab_id && (state.layout.active === detail.tab_id || state.layout.other === detail.tab_id),
       );
+      const viewingDesktop = !desktopOverlayOpen && Boolean(state.desktopOpen) && (
+        detail.desktop_id === "default"
+          ? !state.viewingAccountDesktop
+          : Boolean(detail.desktop_id && state.accountDesktops?.panes?.some((pane) => pane.id === detail.desktop_id))
+      );
       void dispatchDesktopNotification(detail, {
         prefs: notificationPrefsRef.current,
-        viewState: { windowFocused: isWindowFocused(), viewingTerminal },
+        viewState: { windowFocused: isWindowFocused(), viewingTerminal, viewingDesktop },
         nativeAvailable,
         native,
         tr: state.tr,
@@ -1379,6 +1410,75 @@ function App() {
       stream.close();
     };
   }, [status?.ready, clipboardConnection]);
+  const desktopFocusSentRef = useRef(new Map());
+  const runningAccountDesktopKey = (accountDesktops.catalog?.instances ?? accountDesktops.catalog?.accounts ?? [])
+    .filter((item) => item && item.id !== "default" && item.running && !item.browser_only)
+    .map((item) => item.id)
+    .sort()
+    .join(",");
+  const openAccountDesktopKey = accountDesktops.panes.map((pane) => pane.id).sort().join(",");
+  useEffect(() => {
+    const context = getClientContext();
+    if (!status?.ready || context.mode !== "local" || context.client_only) {
+      desktopFocusSentRef.current.clear();
+      return;
+    }
+    const runningIDs = new Set();
+    if (defaultDesktopRunning) runningIDs.add("default");
+    if (runningAccountDesktopKey) {
+      for (const id of runningAccountDesktopKey.split(",")) {
+        if (id) runningIDs.add(id);
+      }
+    }
+    for (const id of Array.from(desktopFocusSentRef.current.keys())) {
+      if (!runningIDs.has(id)) desktopFocusSentRef.current.delete(id);
+    }
+    const desktopSurfaceActive = Boolean(
+      windowFocused &&
+      desktopOpen &&
+      !settingsOpen &&
+      !managementPage &&
+      !showHome &&
+      !safetyOpen &&
+      !dialog &&
+      !storageRecovery,
+    );
+    const focusedIDs = new Set();
+    if (desktopSurfaceActive) {
+      if (openAccountDesktopKey) {
+        for (const id of openAccountDesktopKey.split(",")) {
+          if (id) focusedIDs.add(id);
+        }
+      } else {
+        focusedIDs.add("default");
+      }
+    }
+    for (const id of runningIDs) {
+      const wantFocused = focusedIDs.has(id);
+      if (desktopFocusSentRef.current.get(id) === wantFocused) continue;
+      desktopFocusSentRef.current.set(id, wantFocused);
+      const endpoint = id === "default" ? "/claude-desktop/focus" : `/desktop-instances/${id}/focus`;
+      void api(endpoint, { focused: wantFocused }).catch(() => {
+        if (desktopFocusSentRef.current.get(id) === wantFocused) {
+          desktopFocusSentRef.current.delete(id);
+        }
+      });
+    }
+  }, [
+    status?.ready,
+    clipboardConnection,
+    defaultDesktopRunning,
+    runningAccountDesktopKey,
+    openAccountDesktopKey,
+    windowFocused,
+    desktopOpen,
+    settingsOpen,
+    managementPage,
+    showHome,
+    safetyOpen,
+    dialog,
+    storageRecovery,
+  ]);
   useEffect(() => {
     if (!status?.ready) return;
     const stream = new EventSource(runtimeURL("/browser/events"));

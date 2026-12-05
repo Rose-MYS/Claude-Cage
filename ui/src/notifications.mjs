@@ -5,6 +5,7 @@ export const notificationModes = Object.freeze(["unfocused", "always", "off"]);
 export const defaultNotificationPreferences = Object.freeze({
   turn_completion: "off",
   approval: "off",
+  desktop: "off",
   sound: true,
 });
 
@@ -17,6 +18,9 @@ export function normalizeNotificationPreferences(raw) {
     approval: notificationModes.includes(source.approval)
       ? source.approval
       : defaultNotificationPreferences.approval,
+    desktop: notificationModes.includes(source.desktop)
+      ? source.desktop
+      : defaultNotificationPreferences.desktop,
     sound: typeof source.sound === "boolean" ? source.sound : defaultNotificationPreferences.sound,
   };
 }
@@ -25,6 +29,7 @@ export function notificationModeForEvent(prefs, kind) {
   const normalized = normalizeNotificationPreferences(prefs);
   if (kind === "turn_completed") return normalized.turn_completion;
   if (kind === "approval_requested") return normalized.approval;
+  if (kind === "desktop_notification") return normalized.desktop;
   return "off";
 }
 
@@ -33,6 +38,10 @@ export function shouldDeliverNotification(prefs, event, viewState = {}) {
   const mode = notificationModeForEvent(prefs, event.kind);
   if (mode === "off") return false;
   if (mode === "always") return true;
+  if (event.kind === "desktop_notification") {
+    // "unfocused": suppress only when Cage is focused AND the user is already viewing this Desktop instance.
+    return !(Boolean(viewState.windowFocused) && Boolean(viewState.viewingDesktop));
+  }
   // "unfocused": suppress only when Cage is focused AND the user is already viewing this terminal.
   return !(Boolean(viewState.windowFocused) && Boolean(viewState.viewingTerminal));
 }
@@ -40,6 +49,24 @@ export function shouldDeliverNotification(prefs, event, viewState = {}) {
 export function buildNotificationContent(event, tr = (text, ...values) =>
   values.length ? text.replace(/\{(\d+)\}/g, (match, index) => (Number(index) < values.length ? String(values[index]) : match)) : text,
 ) {
+  if (event?.kind === "desktop_notification") {
+    const rawTitle = typeof event.title === "string" ? event.title.trim() : "";
+    const rawBody = typeof event.body === "string" ? event.body.trim() : "";
+    const label = typeof event.desktop_label === "string" ? event.desktop_label.trim() : "";
+    const title = (rawTitle || (label ? `Claude Desktop · ${label}` : "Claude Desktop")).slice(0, 200);
+    let body = rawBody;
+    if (body) {
+      if (label && rawTitle && !rawTitle.includes(label) && !body.includes(label)) {
+        body = `${label} · ${body}`;
+      }
+    } else {
+      body = label ? tr("{0} · 点击返回 Claude Desktop", label) : tr("点击返回 Claude Desktop");
+    }
+    return {
+      title,
+      body: body.slice(0, 500),
+    };
+  }
   const parts = [event?.workspace_name, event?.terminal_title].filter((item) => typeof item === "string" && item.trim());
   const label = parts.join(" · ");
   if (event?.kind === "approval_requested") {
@@ -83,26 +110,32 @@ export async function dispatchDesktopNotification(
   }
   const normalized = normalizeNotificationPreferences(prefs);
   const { title, body } = buildNotificationContent(event, tr);
+  const playSound = normalized.sound && !Boolean(event.silent);
   if (nativeAvailable?.()) {
     return native("showNotification", {
       id: event.id || "",
       title,
       body,
       terminal_id: event.terminal_id || "",
+      desktop_id: event.desktop_id || "",
       connection_id: connectionId || "",
-      sound: normalized.sound,
+      sound: playSound,
     });
   }
   if (typeof webNotification === "function" && webNotification.permission === "granted") {
     const notice = new webNotification(title, {
       body,
       tag: event.id || undefined,
-      silent: !normalized.sound,
+      silent: !playSound,
     });
     if (onFocus) {
       notice.onclick = () => {
         globalThis.window?.focus?.();
-        onFocus({ terminal_id: event.terminal_id || "", connection_id: connectionId || "" });
+        onFocus({
+          terminal_id: event.terminal_id || "",
+          desktop_id: event.desktop_id || "",
+          connection_id: connectionId || "",
+        });
         notice.close?.();
       };
     }

@@ -36,6 +36,9 @@ func TestNotificationPreferencesStayOnDesktopProfile(t *testing.T) {
 	if got := request(s, "POST", endpoint, s.origin, `{"approval":"invalid"}`, true).Code; got != 400 {
 		t.Fatalf("invalid approval: %d", got)
 	}
+	if got := request(s, "POST", endpoint, s.origin, `{"desktop":"invalid"}`, true).Code; got != 400 {
+		t.Fatalf("invalid desktop: %d", got)
+	}
 
 	w := request(s, "GET", endpoint, "", "", true)
 	var pref NotificationPreferences
@@ -43,26 +46,26 @@ func TestNotificationPreferencesStayOnDesktopProfile(t *testing.T) {
 		t.Fatalf("GET defaults: %d %s", w.Code, w.Body.String())
 	}
 	// A profile that never saved a choice stays silent and never prompts.
-	if pref.TurnCompletion != "off" || pref.Approval != "off" {
+	if pref.TurnCompletion != "off" || pref.Approval != "off" || pref.Desktop != "off" {
 		t.Fatalf("unexpected defaults: %+v", pref)
 	}
 	if _, err := os.Stat(path); !errors.Is(err, os.ErrNotExist) {
 		t.Fatalf("reading a fresh profile wrote a preference: %v", err)
 	}
 
-	w = request(s, "POST", endpoint, s.origin, `{"turn_completion":"always","approval":"off","sound":false}`, true)
+	w = request(s, "POST", endpoint, s.origin, `{"turn_completion":"always","approval":"off","desktop":"unfocused","sound":false}`, true)
 	if w.Code != 200 {
 		t.Fatalf("POST notifications: %d %s", w.Code, w.Body.String())
 	}
 	loaded := loadNotificationPreferences(desktop)
-	if loaded.TurnCompletion != "always" || loaded.Approval != "off" || loaded.Sound {
+	if loaded.TurnCompletion != "always" || loaded.Approval != "off" || loaded.Desktop != "unfocused" || loaded.Sound {
 		t.Fatalf("saved preference mismatch: %+v", loaded)
 	}
-	// An explicit earlier choice is kept as written, not replaced by defaults.
+	// An explicit earlier choice without desktop keeps its saved modes and defaults desktop to off.
 	if err := os.WriteFile(path, []byte(`{"turn_completion":"unfocused","approval":"unfocused","sound":true}`), 0600); err != nil {
 		t.Fatal(err)
 	}
-	if loaded = loadNotificationPreferences(desktop); loaded.TurnCompletion != "unfocused" || loaded.Approval != "unfocused" || !loaded.Sound {
+	if loaded = loadNotificationPreferences(desktop); loaded.TurnCompletion != "unfocused" || loaded.Approval != "unfocused" || loaded.Desktop != "off" || !loaded.Sound {
 		t.Fatalf("saved choice was overwritten: %+v", loaded)
 	}
 	if _, err := os.Stat(filepath.Join(s.profile, notificationPreferenceFile)); !errors.Is(err, os.ErrNotExist) {
@@ -149,6 +152,70 @@ func TestNotificationDispatchDeduplicatesAndStreamsSSE(t *testing.T) {
 	if got.ID != "conn-1:turn:1" || got.Kind != "turn_completed" || got.TerminalID != "a1b2c3d4e5f60708" ||
 		got.TabID != "terminal:a1b2c3d4e5f60708" || got.TerminalTitle != "Claude 1" || got.WorkspaceName != "my-project" {
 		t.Fatalf("unexpected notification payload: %+v", got)
+	}
+
+	// Invalid desktop ID or empty content is ignored.
+	if s.dispatchDesktopNotification(guestDesktopNotificationEvent{ID: "d:1", Event: "desktop_notification", DesktopID: "../bad", Title: "Hi"}) {
+		t.Fatal("invalid desktop_id should be ignored")
+	}
+	if s.dispatchDesktopNotification(guestDesktopNotificationEvent{ID: "d:2", Event: "desktop_notification", DesktopID: "default", Title: "   ", Body: ""}) {
+		t.Fatal("empty desktop notification should be ignored")
+	}
+	if !s.dispatchDesktopNotification(guestDesktopNotificationEvent{
+		ID: "desktop:default:1:1000", Event: "desktop_notification", DesktopID: "default",
+		AppName: "Claude", Title: "Claude 完成任务", Body: "所有测试已通过", Urgency: "critical", Silent: true,
+	}) {
+		t.Fatal("expected valid desktop notification to publish")
+	}
+	if s.dispatchDesktopNotification(guestDesktopNotificationEvent{
+		ID: "desktop:default:1:1000", Event: "desktop_notification", DesktopID: "default",
+		Title: "Claude 完成任务", Body: "所有测试已通过",
+	}) {
+		t.Fatal("duplicate desktop notification ID must not publish twice")
+	}
+	// Consume blank line after first SSE message, then read second SSE message.
+	_, _ = reader.ReadString('\n')
+	eventLine2, err := reader.ReadString('\n')
+	if err != nil || strings.TrimSpace(eventLine2) != "event: notification" {
+		t.Fatalf("expected second event header, got %q err=%v", eventLine2, err)
+	}
+	dataLine2, err := reader.ReadString('\n')
+	if err != nil || !strings.HasPrefix(dataLine2, "data: ") {
+		t.Fatalf("expected second data line, got %q err=%v", dataLine2, err)
+	}
+	var gotDesktop notificationEvent
+	if err := json.Unmarshal([]byte(strings.TrimPrefix(strings.TrimSpace(dataLine2), "data: ")), &gotDesktop); err != nil {
+		t.Fatalf("decode desktop notification event: %v", err)
+	}
+	if gotDesktop.ID != "desktop:default:1:1000" || gotDesktop.Kind != "desktop_notification" || gotDesktop.DesktopID != "default" ||
+		gotDesktop.Title != "Claude 完成任务" || gotDesktop.Body != "所有测试已通过" || gotDesktop.Urgency != "critical" || !gotDesktop.Silent {
+		t.Fatalf("unexpected desktop notification payload: %+v", gotDesktop)
+	}
+}
+
+func TestDesktopFocusEndpointValidation(t *testing.T) {
+	s := testServer(t)
+	h := s.handler()
+	send := func(body string, trusted bool) *httptest.ResponseRecorder {
+		req := httptest.NewRequest("POST", s.origin+"/api/claude-desktop/focus", strings.NewReader(body))
+		req.Header.Set("Origin", s.origin)
+		req.Header.Set("Content-Type", "application/json")
+		req.AddCookie(&http.Cookie{Name: s.cookieName(), Value: s.session})
+		if trusted {
+			req.AddCookie(&http.Cookie{Name: s.cookieName() + "-desktop", Value: trustedViewProof(s.token)})
+		}
+		w := httptest.NewRecorder()
+		h.ServeHTTP(w, req)
+		return w
+	}
+	if w := send(`{"focused":false}`, false); w.Code != http.StatusForbidden {
+		t.Fatalf("untrusted focus call should be 403, got %d", w.Code)
+	}
+	if w := send(`{}`, true); w.Code != http.StatusBadRequest {
+		t.Fatalf("missing focused field should be 400, got %d", w.Code)
+	}
+	if w := send(`{"focused":false}`, true); w.Code != http.StatusOK {
+		t.Fatalf("stopped-vm focus call should succeed cleanly, got %d %s", w.Code, w.Body.String())
 	}
 }
 

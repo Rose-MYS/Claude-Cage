@@ -39,8 +39,12 @@ func (s *Server) accountDesktopsSupported() bool {
 func (s *Server) accountDesktop(w http.ResponseWriter, r *http.Request) {
 	id, action := r.PathValue("id"), r.PathValue("action")
 	browser := action == "browser" || action == "browser-ip" || action == "browser-claude"
-	if !validClaudeID(id) || !(r.Method == "GET" && (action == "vnc" || action == "vnc-credentials" || action == "clipboard" || action == "input") || r.Method == "POST" && (action == "start" || action == "stop" || action == "resize" || browser)) {
+	if !validClaudeID(id) || !(r.Method == "GET" && (action == "vnc" || action == "vnc-credentials" || action == "clipboard" || action == "input") || r.Method == "POST" && (action == "start" || action == "stop" || action == "resize" || action == "focus" || browser)) {
 		http.NotFound(w, r)
+		return
+	}
+	if action == "focus" {
+		s.handleDesktopFocus(w, r, id)
 		return
 	}
 	var size displaySize

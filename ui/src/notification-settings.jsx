@@ -86,7 +86,7 @@ export function NotificationSettings({ onUpdated }) {
       setPrefs(saved);
       onUpdated?.(saved);
       window.dispatchEvent(new CustomEvent("cage-notification-preferences", { detail: saved }));
-      const enablesAny = saved.turn_completion !== "off" || saved.approval !== "off";
+      const enablesAny = saved.turn_completion !== "off" || saved.approval !== "off" || saved.desktop !== "off";
       if (enablesAny && systemStatus?.supported && systemStatus.permission === "not_determined") {
         await requestPermission();
       }
@@ -177,7 +177,7 @@ export function NotificationSettings({ onUpdated }) {
   };
 
   const permission = systemStatus?.permission || "unknown";
-  const allOff = prefs.turn_completion === "off" && prefs.approval === "off";
+  const allOff = prefs.turn_completion === "off" && prefs.approval === "off" && prefs.desktop === "off";
   // Windows follows its own notification sound setting; show the switch only
   // where Cage can actually choose a sound.
   const soundSupported = systemStatus?.sound !== false;
@@ -280,6 +280,27 @@ export function NotificationSettings({ onUpdated }) {
             value={prefs.approval}
             disabled={loading || saving}
             onValueChange={(value) => persist({ approval: value })}
+          >
+            {modeOptions.map(([value, label]) => (
+              <option key={value} value={value}>
+                {label}
+              </option>
+            ))}
+          </InlineSelect>
+        </div>
+      </div>
+
+      <div className="notification-row">
+        <div className="notification-row-copy">
+          <strong>{tr("Claude Desktop 通知")}</strong>
+          <small>{tr("环境中的 Claude Desktop 发出任务完成或等待确认等通知时转发到本机，点击通知可回到对应 Desktop 实例。")}</small>
+        </div>
+        <div className="notification-row-control">
+          <InlineSelect
+            aria-label={tr("Claude Desktop 通知")}
+            value={prefs.desktop}
+            disabled={loading || saving}
+            onValueChange={(value) => persist({ desktop: value })}
           >
             {modeOptions.map(([value, label]) => (
               <option key={value} value={value}>

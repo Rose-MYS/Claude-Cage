@@ -3711,5 +3711,9 @@
   "设备已改名": "裝置已改名",
   "这台设备在 Tailscale 中的名称已从 {0} 改为 {1}。如果你在 Tailscale 管理后台手动改过名称，以管理后台为准。": "這台裝置在 Tailscale 中的名稱已從 {0} 改為 {1}。如果你在 Tailscale 管理後台手動改過名稱，以管理後台為準。",
   "新名称": "新名稱",
-  "知道了": "知道了"
+  "知道了": "知道了",
+  "Claude Desktop 通知": "Claude Desktop 通知",
+  "环境中的 Claude Desktop 发出任务完成或等待确认等通知时转发到本机，点击通知可回到对应 Desktop 实例。": "環境中的 Claude Desktop 發出任務完成或等待確認等通知時轉發到本機，點擊通知可回到對應 Desktop 實例。",
+  "{0} · 点击返回 Claude Desktop": "{0} · 點擊返回 Claude Desktop",
+  "点击返回 Claude Desktop": "點擊返回 Claude Desktop"
 }

@@ -11,13 +11,15 @@ import {
 
 test("normalizeNotificationPreferences fills defaults and rejects invalid modes", () => {
   assert.deepEqual(normalizeNotificationPreferences(null), defaultNotificationPreferences);
-  assert.deepEqual(normalizeNotificationPreferences({ turn_completion: "bogus", approval: "always", sound: false }), {
+  assert.deepEqual(normalizeNotificationPreferences({ turn_completion: "bogus", approval: "always", desktop: "unfocused", sound: false }), {
     turn_completion: "off",
     approval: "always",
+    desktop: "unfocused",
     sound: false,
   });
   assert.equal(defaultNotificationPreferences.turn_completion, "off");
   assert.equal(defaultNotificationPreferences.approval, "off");
+  assert.equal(defaultNotificationPreferences.desktop, "off");
 });
 
 test("shouldDeliverNotification honors unfocused, always, and off modes", () => {
@@ -65,5 +67,47 @@ test("dispatchDesktopNotification sends once per event id and passes sound and t
   assert.equal(calls[0].action, "showNotification");
   assert.equal(calls[0].payload.terminal_id, "0123456789abcdef");
   assert.equal(calls[0].payload.connection_id, "local");
+  assert.equal(calls[0].payload.sound, false);
+});
+
+test("desktop_notification honors desktop preference, viewingDesktop, label, silent hint, and desktop_id click target", async () => {
+  const event = {
+    id: "desktop:0123456789abcdef01234567:1:1000",
+    kind: "desktop_notification",
+    desktop_id: "0123456789abcdef01234567",
+    desktop_label: "Claude-VM3",
+    title: "Claude 完成任务",
+    body: "单测已全部通过",
+    silent: false,
+  };
+  assert.equal(shouldDeliverNotification({ desktop: "off" }, event, { windowFocused: false, viewingDesktop: false }), false);
+  assert.equal(shouldDeliverNotification({ desktop: "always" }, event, { windowFocused: true, viewingDesktop: true }), true);
+  assert.equal(shouldDeliverNotification({ desktop: "unfocused" }, event, { windowFocused: true, viewingDesktop: true }), false);
+  assert.equal(shouldDeliverNotification({ desktop: "unfocused" }, event, { windowFocused: true, viewingDesktop: false }), true);
+  assert.equal(shouldDeliverNotification({ desktop: "unfocused" }, event, { windowFocused: false, viewingDesktop: true }), true);
+
+  const content = buildNotificationContent(event);
+  assert.equal(content.title, "Claude 完成任务");
+  assert.equal(content.body, "Claude-VM3 · 单测已全部通过");
+
+  const calls = [];
+  const res = await dispatchDesktopNotification(
+    { ...event, silent: true },
+    {
+      prefs: { desktop: "unfocused", sound: true },
+      viewState: { windowFocused: false, viewingDesktop: true },
+      nativeAvailable: () => true,
+      native: async (action, payload) => {
+        calls.push({ action, payload });
+        return { delivered: true, permission: "authorized" };
+      },
+      connectionId: "local",
+      dedup: createNotificationDeduplicator(),
+    },
+  );
+  assert.equal(res.delivered, true);
+  assert.equal(calls.length, 1);
+  assert.equal(calls[0].payload.desktop_id, "0123456789abcdef01234567");
+  assert.equal(calls[0].payload.terminal_id, "");
   assert.equal(calls[0].payload.sound, false);
 });

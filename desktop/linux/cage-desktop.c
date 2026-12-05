@@ -422,16 +422,21 @@ static void open_notification_target(const char *raw, const char *token) {
         publish_visibility();
     }
     if (!raw || !*raw) return;
-    const char *sep = strchr(raw, '\n');
-    char *terminal_id = sep ? g_strndup(raw, (gsize)(sep - raw)) : g_strdup(raw);
-    const char *connection_id = sep ? sep + 1 : "";
-    if (*terminal_id) {
+    const char *sep1 = strchr(raw, '\n');
+    char *terminal_id = sep1 ? g_strndup(raw, (gsize)(sep1 - raw)) : g_strdup(raw);
+    const char *rest = sep1 ? sep1 + 1 : "";
+    const char *sep2 = strchr(rest, '\n');
+    char *desktop_id = sep2 ? g_strndup(rest, (gsize)(sep2 - rest)) : g_strdup("");
+    const char *connection_id = sep2 ? sep2 + 1 : rest;
+    if (*terminal_id || *desktop_id) {
         char *q_term = quote(terminal_id);
+        char *q_desk = quote(desktop_id);
         char *q_conn = quote(connection_id);
-        char *code = g_strdup_printf("window.dispatchEvent(new CustomEvent('cage-notification-click',{detail:{terminal_id:%s,connection_id:%s}}));", q_term, q_conn);
+        char *code = g_strdup_printf("window.dispatchEvent(new CustomEvent('cage-notification-click',{detail:{terminal_id:%s,desktop_id:%s,connection_id:%s}}));", q_term, q_desk, q_conn);
         script(code);
-        g_free(code); g_free(q_conn); g_free(q_term);
+        g_free(code); g_free(q_conn); g_free(q_desk); g_free(q_term);
     }
+    g_free(desktop_id);
     g_free(terminal_id);
 }
 static void notification_signal(GDBusConnection *connection, const char *sender, const char *path, const char *interface, const char *signal, GVariant *parameters, gpointer data) {
@@ -533,7 +538,7 @@ static void notification_sent(GObject *source, GAsyncResult *result, gpointer da
     g_free(send);
 }
 static void notification_send(WebKitScriptMessageReply *reply, JSCContext *context, const char *title, const char *body,
-                              const char *terminal_id, const char *connection_id, gboolean sound) {
+                              const char *terminal_id, const char *desktop_id, const char *connection_id, gboolean sound) {
     GDBusConnection *bus = notification_bus();
     if (!bus) {
         reply_json(reply, context, "{\"delivered\":false,\"permission\":\"unavailable\"}");
@@ -549,7 +554,7 @@ static void notification_send(WebKitScriptMessageReply *reply, JSCContext *conte
     else g_variant_builder_add(&hints, "{sv}", "suppress-sound", g_variant_new_boolean(TRUE));
     NotificationSend *send = g_new0(NotificationSend, 1);
     send->pending = pending_reply(reply, context);
-    send->target = g_strdup_printf("%s\n%s", terminal_id, connection_id);
+    send->target = g_strdup_printf("%s\n%s\n%s", terminal_id, desktop_id, connection_id);
     g_dbus_connection_call(bus, NOTIFY_NAME, NOTIFY_PATH, NOTIFY_NAME, "Notify",
         g_variant_new("(susssasa{sv}i)", "Cage", 0, "io.github.lee_xeo.Cage", title, body, &actions, &hints, -1),
         G_VARIANT_TYPE("(u)"), G_DBUS_CALL_FLAGS_NONE, 5000, NULL, notification_sent, send);
@@ -1386,14 +1391,17 @@ static gboolean bridge_received(WebKitUserContentManager *manager, JSCValue *val
         const char *title = text_member(request, "title");
         const char *body = text_member(request, "body");
         const char *terminal_id = text_member(request, "terminal_id");
+        const char *desktop_id = text_member(request, "desktop_id");
         const char *connection_id = text_member(request, "connection_id");
         JsonNode *sound = request ? json_object_get_member(request, "sound") : NULL;
         gboolean valid_terminal = !*terminal_id || (strlen(terminal_id) == 16 && strspn(terminal_id, "0123456789abcdef") == 16);
+        gboolean valid_desktop = !*desktop_id || !strcmp(desktop_id, "default") || (strlen(desktop_id) == 24 && strspn(desktop_id, "0123456789abcdef") == 24);
         if (!*title || strlen(title) > 600 || !g_utf8_validate(title, -1, NULL)) reply_error(reply, "通知标题无效。");
         else if (strlen(body) > 1500 || !g_utf8_validate(body, -1, NULL)) reply_error(reply, "通知内容过长。");
         else if (!valid_terminal) reply_error(reply, "通知目标终端无效。");
+        else if (!valid_desktop) reply_error(reply, "通知目标桌面无效。");
         else if (strlen(connection_id) > 128) reply_error(reply, "通知连接标识无效。");
-        else notification_send(reply, context, title, body, terminal_id, connection_id,
+        else notification_send(reply, context, title, body, terminal_id, desktop_id, connection_id,
             !sound || !JSON_NODE_HOLDS_VALUE(sound) || json_node_get_value_type(sound) != G_TYPE_BOOLEAN || json_node_get_boolean(sound));
     } else if (!strcmp(name, "focusWindow")) {
         if (app.window) {

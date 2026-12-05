@@ -3711,5 +3711,9 @@
   "设备已改名": "Appareil renommé",
   "这台设备在 Tailscale 中的名称已从 {0} 改为 {1}。如果你在 Tailscale 管理后台手动改过名称，以管理后台为准。": "Le nom de cet appareil dans Tailscale est passé de {0} à {1}. Si vous l'avez modifié manuellement dans la console d'administration Tailscale, le nom défini dans la console prévaut.",
   "新名称": "nouveau nom",
-  "知道了": "Compris"
+  "知道了": "Compris",
+  "Claude Desktop 通知": "Notifications Claude Desktop",
+  "环境中的 Claude Desktop 发出任务完成或等待确认等通知时转发到本机，点击通知可回到对应 Desktop 实例。": "Transfère sur cet ordinateur les notifications de Claude Desktop lorsqu'une tâche se termine ou attend une confirmation ; cliquez pour revenir à l'instance Desktop correspondante.",
+  "{0} · 点击返回 Claude Desktop": "{0} · Cliquer pour revenir à Claude Desktop",
+  "点击返回 Claude Desktop": "Cliquer pour revenir à Claude Desktop"
 }
